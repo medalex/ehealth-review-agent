@@ -155,6 +155,7 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
                     }, ct);
 
                 JsonNode result;
+                JsonObject? evidence = null;
                 var documentIds = new List<string>();
                 switch (call.Name)
                 {
@@ -164,6 +165,7 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
                     case "get_records":
                         var answer = await recordsTool.RunAsync(Argument(call, "source_id"), ct);
                         result = answer.Result;
+                        evidence = answer.Evidence;
                         documentIds.AddRange(answer.Documents.Select(d => d.RecordId));
                         documents.AddRange(answer.Documents.Select(d =>
                             new DataContent(Convert.FromBase64String(d.PdfBase64), "application/pdf") { Name = d.RecordId }));
@@ -187,13 +189,14 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
                 }
                 var text = result.ToJsonString();
                 results.Add(new FunctionResultContent(call.CallId, text));
-                steps.Add(new ReviewStep(call.Name, arguments, text));
+                steps.Add(new ReviewStep(call.Name, arguments, text, evidence));
                 if (log is not null)
                     await log.WriteAsync("tool_result", $"step {step}: {call.Name} → {Outline(result, documentIds.Count)}",
                         new JsonObject
                         {
                             ["step"] = step, ["tool"] = call.Name, ["result"] = result.DeepClone(),
                             ["documents"] = new JsonArray(documentIds.Select(id => (JsonNode)id).ToArray()),
+                            ["evidence"] = evidence?.DeepClone(),
                         }, ct);
             }
             if (signal is not null)
@@ -234,4 +237,5 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
 public sealed record ReviewResult(bool Finished, string? Answer, string? FinishReason, IReadOnlyList<ReviewStep> Steps,
     JsonObject? Signal);
 
-public sealed record ReviewStep(string Tool, string? Arguments, string Result);
+// Evidence: for get_records, what MFSSIA and the source gave in full (see GetRecordsTool); never shown to the model.
+public sealed record ReviewStep(string Tool, string? Arguments, string Result, JsonObject? Evidence);

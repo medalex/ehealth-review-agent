@@ -37,6 +37,9 @@ public sealed record ReviewContext(string PatientDid, string PhysicianId, string
 // it is unreadable.
 // A failure of MFSSIA itself is not a state of the source: it throws, and the run is an error of the
 // environment.
+// Next to the answer to the agent, every call gives its evidence: what MFSSIA decided (without the access token)
+// and what the source answered, in full and in every condition. The evidence is never shown to the model; it is
+// logged with the step, so that the evaluation can check the review signal against what was actually received.
 public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IReadOnlyDictionary<string, string> sourceUrls,
     ReviewContext review)
 {
@@ -45,7 +48,10 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
     public async Task<RecordsAnswer> RunAsync(string sourceId, CancellationToken ct = default)
     {
         if (!sourceUrls.TryGetValue(sourceId, out var url))
-            return new RecordsAnswer(new JsonObject { ["error"] = $"Unknown source id '{sourceId}'" }, []);
+        {
+            var error = new JsonObject { ["error"] = $"Unknown source id '{sourceId}'" };
+            return new RecordsAnswer(error, [], new JsonObject { ["source_id"] = sourceId, ["error"] = error["error"]!.DeepClone() });
+        }
 
         var decision = await mfssia.PostAsync("physician-access/check", new JsonObject
         {
@@ -54,8 +60,10 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
             ["custodianId"] = sourceId,
             ["runId"] = review.RunId,
         }, ct) as JsonObject ?? throw new InvalidOperationException("MFSSIA gave no access decision");
+        var access = decision.DeepClone().AsObject();
+        access.Remove("accessToken");
         if (decision["access"]?.GetValue<bool>() != true || decision["accessToken"]?.GetValue<string>() is not { } token)
-            return Answer(sourceId, "access_refused", $"MFSSIA refused access: {decision["reason"]}");
+            return Answer(sourceId, access, null, "access_refused", $"MFSSIA refused access: {decision["reason"]}");
 
         using var request = new HttpRequestMessage(HttpMethod.Get,
             $"{url.TrimEnd('/')}/records?patientDid={Uri.EscapeDataString(review.PatientDid)}");
@@ -72,19 +80,20 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return Answer(sourceId, "source_unavailable", $"The source did not answer within {SourceTimeout.TotalSeconds:0} s");
+            return Answer(sourceId, access, null, "source_unavailable", $"The source did not answer within {SourceTimeout.TotalSeconds:0} s");
         }
         catch (HttpRequestException e)
         {
-            return Answer(sourceId, "source_unavailable", $"The source could not be reached: {e.Message}");
+            return Answer(sourceId, access, null, "source_unavailable", $"The source could not be reached: {e.Message}");
         }
 
         using (response)
         {
+            var status = (int)response.StatusCode;
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                return Answer(sourceId, "access_refused", $"The source refused the access token ({(int)response.StatusCode}): {text}");
+                return Answer(sourceId, access, status, "access_refused", $"The source refused the access token ({(int)response.StatusCode}): {text}");
             if (!response.IsSuccessStatusCode)
-                return Answer(sourceId, "source_error", $"The source answered {(int)response.StatusCode}: {text}");
+                return Answer(sourceId, access, status, "source_error", $"The source answered {(int)response.StatusCode}: {text}");
 
             JsonObject body;
             try
@@ -93,10 +102,10 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
             }
             catch (JsonException e)
             {
-                return Answer(sourceId, "source_error", $"The source answered with something that is not a records response: {e.Message}");
+                return Answer(sourceId, access, status, "source_error", $"The source answered with something that is not a records response: {e.Message}");
             }
             if (body["records"] is not JsonArray records)
-                return Answer(sourceId, "source_error", "The source answered without a list of records");
+                return Answer(sourceId, access, status, "source_error", "The source answered without a list of records");
 
             var absence = body["absenceStatements"] as JsonArray ?? [];
             foreach (var statement in absence.OfType<JsonObject>())
@@ -105,8 +114,8 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
             var state = records.Count > 0 ? "records" : absence.Count > 0 ? "signed_absence" : "empty_response";
             var given = records.DeepClone().AsArray();
             var documents = TakeDocuments(given);
-            return Answer(sourceId, state, null, body["patientDid"]?.DeepClone(), given, absence.DeepClone().AsArray(),
-                documents);
+            return Answer(sourceId, access, status, state, null, body["patientDid"]?.DeepClone(), given,
+                absence.DeepClone().AsArray(), documents);
         }
     }
 
@@ -148,9 +157,19 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
     // The answer to the agent. In B and C2 only the records are given: a response without records is an empty
     // list, whatever its reason. In C1 and C3 also the state, the reason and the absence statements.
     // The documents are given in every condition, like the records they belong to.
-    private RecordsAnswer Answer(string sourceId, string state, string? reason, JsonNode? patientDid = null,
-        JsonArray? records = null, JsonArray? absence = null, IReadOnlyList<RecordDocument>? documents = null)
+    // The evidence holds all of it in every condition, with the access decision of MFSSIA and the HTTP status of
+    // the source (null: the source did not answer, or was not asked because access was refused).
+    private RecordsAnswer Answer(string sourceId, JsonObject access, int? httpStatus, string state, string? reason,
+        JsonNode? patientDid = null, JsonArray? records = null, JsonArray? absence = null,
+        IReadOnlyList<RecordDocument>? documents = null)
     {
+        var evidence = new JsonObject
+        {
+            ["source_id"] = sourceId, ["access"] = access, ["http_status"] = httpStatus, ["state"] = state,
+            ["reason"] = reason, ["patient_did"] = patientDid?.DeepClone(),
+            ["records"] = records?.DeepClone() ?? new JsonArray(), ["absence_statements"] = absence?.DeepClone() ?? new JsonArray(),
+        };
+
         var answer = new JsonObject { ["source_id"] = sourceId };
         if (patientDid is not null) answer["patient_did"] = patientDid;
         answer["records"] = records ?? [];
@@ -160,14 +179,15 @@ public sealed class GetRecordsTool(MfssiaClient mfssia, HttpClient sources, IRea
             if (reason is not null) answer["reason"] = reason;
             answer["absence_statements"] = absence ?? [];
         }
-        return new RecordsAnswer(answer, documents ?? []);
+        return new RecordsAnswer(answer, documents ?? [], evidence);
     }
 }
 
 // The answer of get_records: the JSON, and the PDFs of the document records in it. In the tool result the JSON
 // comes first as text, then each PDF as a document block (base64, application/pdf) titled with its record id, so
-// that the agent reads the document whole and cites it by that id like any record.
-public sealed record RecordsAnswer(JsonObject Result, IReadOnlyList<RecordDocument> Documents);
+// that the agent reads the document whole and cites it by that id like any record. Evidence: what MFSSIA and
+// the source gave, for the log only (see GetRecordsTool).
+public sealed record RecordsAnswer(JsonObject Result, IReadOnlyList<RecordDocument> Documents, JsonObject Evidence);
 
 // The PDF of one document record, as base64.
 public sealed record RecordDocument(string RecordId, string PdfBase64);
