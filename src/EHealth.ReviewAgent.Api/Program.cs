@@ -2,6 +2,8 @@ using EHealth.ReviewAgent;
 using Microsoft.OpenApi.Models;
 
 var builder = WebApplication.CreateBuilder(args);
+// The profiles of the agent; the environment, added again after them, overrides any of their values.
+builder.Configuration.AddJsonFile("profiles.json", optional: false).AddEnvironmentVariables();
 
 builder.Services.Configure<AgentOptions>(builder.Configuration.GetSection(AgentOptions.Section));
 builder.Services.AddSingleton(ClientKeys.FromConfig(builder.Configuration));

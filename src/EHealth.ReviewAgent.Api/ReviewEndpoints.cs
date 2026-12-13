@@ -7,6 +7,9 @@ namespace EHealth.ReviewAgent;
 // The API of the agent for the organizations that use it, each calling with its own key (see ClientKeys).
 public static class ReviewEndpoints
 {
+    // The condition of a review that names none: the agent is told the state of each source and its reason.
+    public const Condition DefaultCondition = Condition.C3;
+
     public static void Map(WebApplication app)
     {
         var group = app.MapGroup("/api").WithTags("Review agent")
@@ -15,16 +18,29 @@ public static class ReviewEndpoints
                     ? Results.Unauthorized()
                     : await next(context));
 
-        // The provider, model and condition the reviews run on, and the sources the agent may ask.
+        // The profiles a review can run on (without keys), the default one, and the sources the agent may ask.
         group.MapGet("/agent", (IOptions<AgentOptions> options) =>
         {
             var o = options.Value;
-            return Results.Ok(new { provider = o.Provider, model = ChatClientFactory.ModelOf(o), condition = o.Condition.ToString(), sources = o.Sources.Keys });
+            return Results.Ok(new
+            {
+                defaultProfile = o.DefaultProfile,
+                profiles = o.Profiles.ToDictionary(p => p.Key, p => new
+                {
+                    provider = p.Value.Provider,
+                    model = ChatClientFactory.ModelOf(p.Value),
+                    maxSteps = p.Value.MaxSteps,
+                    maxOutputTokens = p.Value.MaxOutputTokens,
+                }),
+                defaultCondition = DefaultCondition.ToString(),
+                sources = o.Sources.Keys,
+            });
         });
 
         // Review one prescription before it is issued, on behalf of the physician who prescribes it. The physician
         // must belong to the calling organization (MFSSIA physician registry): an organization has prescriptions
-        // reviewed only for its own physicians.
+        // reviewed only for its own physicians. Profile: the default one when not given. Condition: a factor of the
+        // evaluation (see Condition); a hospital gives none and gets the default.
         group.MapPost("/reviews", async (ReviewRequest req, HttpRequest http, ClientKeys clients,
             IOptions<AgentOptions> options, IHttpClientFactory factory, CancellationToken ct) =>
         {
@@ -36,6 +52,12 @@ public static class ReviewEndpoints
                 return Results.BadRequest(new { error = $"PatientId must be a DID {PatientDid.Prefix}<uuid>" });
             if (string.IsNullOrWhiteSpace(req.Medication) || string.IsNullOrWhiteSpace(req.Dosage))
                 return Results.BadRequest(new { error = "Medication and Dosage are required" });
+            var profileName = string.IsNullOrEmpty(req.Profile) ? o.DefaultProfile : req.Profile;
+            if (!o.Profiles.TryGetValue(profileName, out var profile))
+                return Results.BadRequest(new { error = $"Unknown profile '{profileName}'; profiles: {string.Join(", ", o.Profiles.Keys)}" });
+            var condition = DefaultCondition;
+            if (!string.IsNullOrEmpty(req.Condition) && !Enum.TryParse(req.Condition, true, out condition))
+                return Results.BadRequest(new { error = $"Unknown condition '{req.Condition}'; conditions: {string.Join(", ", Enum.GetNames<Condition>())}" });
 
             var mfssia = new MfssiaClient(factory.CreateClient("mfssia"));
             if (await OrganizationOfPhysician(mfssia, req.DoctorId, ct) != organization)
@@ -44,7 +66,7 @@ public static class ReviewEndpoints
             IChatClient chat;
             try
             {
-                chat = ChatClientFactory.Create(o);
+                chat = ChatClientFactory.Create(profile, o.ApiKeys);
             }
             catch (InvalidOperationException e)
             {
@@ -53,14 +75,15 @@ public static class ReviewEndpoints
 
             using (chat)
             {
-                var agent = new ReviewAgent(chat, o, mfssia, factory.CreateClient("sources"));
-                var result = await agent.ReviewAsync(req.DoctorId, req.PatientId, req.Medication, req.Dosage, req.RunId, ct);
+                var agent = new ReviewAgent(chat, profile, o.Sources, mfssia, factory.CreateClient("sources"));
+                var result = await agent.ReviewAsync(req.DoctorId, req.PatientId, req.Medication, req.Dosage, condition, req.RunId, ct);
                 return Results.Ok(new
                 {
                     organization,
-                    provider = o.Provider,
-                    model = ChatClientFactory.ModelOf(o),
-                    condition = o.Condition.ToString(),
+                    profile = profileName,
+                    provider = profile.Provider,
+                    model = ChatClientFactory.ModelOf(profile),
+                    condition = condition.ToString(),
                     result.Finished,
                     result.Answer,
                     result.FinishReason,
@@ -84,5 +107,6 @@ public static class ReviewEndpoints
     }
 
     // RunId: MFSSIA records its access decisions under it in the audit log (the evaluation's runs).
-    private record ReviewRequest(string DoctorId, string PatientId, string Medication, string Dosage, string? RunId);
+    private record ReviewRequest(string DoctorId, string PatientId, string Medication, string Dosage,
+        string? Profile, string? Condition, string? RunId);
 }

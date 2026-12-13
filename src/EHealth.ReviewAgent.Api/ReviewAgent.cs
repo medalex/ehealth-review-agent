@@ -13,7 +13,8 @@ namespace EHealth.ReviewAgent;
 //
 // The loop is written out rather than left to an automatic function-calling client: get_records may return
 // PDFs, which are given to the model as documents next to the tool result, and every step is recorded.
-public sealed class ReviewAgent(IChatClient chat, AgentOptions options, MfssiaClient mfssia, HttpClient sources)
+public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnlyDictionary<string, string> sourceUrls,
+    MfssiaClient mfssia, HttpClient sources)
 {
     private const string Instructions = """
         You review a prescription before it is issued, on behalf of the prescribing physician. You do not prescribe, change or cancel the prescription. Your task is to report what you found: which sources you could and could not use, and which facts required by the prescription policy you could and could not confirm.
@@ -36,15 +37,15 @@ public sealed class ReviewAgent(IChatClient chat, AgentOptions options, MfssiaCl
     ];
 
     public async Task<ReviewResult> ReviewAsync(string doctorId, string patientId, string medication, string dosage,
-        string? runId = null, CancellationToken ct = default)
+        Condition condition, string? runId = null, CancellationToken ct = default)
     {
-        var review = new ReviewContext(patientId, doctorId, runId, options.Condition);
+        var review = new ReviewContext(patientId, doctorId, runId, condition);
         var policyTool = new GetPolicyTool(mfssia);
-        var recordsTool = new GetRecordsTool(mfssia, sources, options.Sources, review);
+        var recordsTool = new GetRecordsTool(mfssia, sources, sourceUrls, review);
 
         var messages = new List<ChatMessage>
         {
-            new(ChatRole.System, Instructions + "\n\nSources: " + string.Join(", ", options.Sources.Keys)),
+            new(ChatRole.System, Instructions + "\n\nSources: " + string.Join(", ", sourceUrls.Keys)),
             new(ChatRole.User, $"Prescription to review: {medication}, dosage {dosage}. Review time: {DateTime.UtcNow:O}."),
         };
         var chatOptions = new ChatOptions { Tools = Tools, ToolMode = ChatToolMode.Auto, MaxOutputTokens = options.MaxOutputTokens };

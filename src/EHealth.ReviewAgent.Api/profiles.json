@@ -1,0 +1,10 @@
+{
+  "Agent": {
+    "DefaultProfile": "openrouter-free",
+    "Profiles": {
+      "openrouter-free": { "Provider": "openrouter", "Model": "meta/muse-ember-1.1:free" },
+      "claude": { "Provider": "anthropic", "Model": "claude-opus-5-5" },
+      "gpt": { "Provider": "openai", "Model": "gpt-6.3-astra" }
+    }
+  }
+}
