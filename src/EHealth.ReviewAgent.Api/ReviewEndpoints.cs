@@ -99,10 +99,13 @@ public static class ReviewEndpoints
                     var result = await agent.ReviewAsync(req.DoctorId, req.PatientId, req.Medication, req.Dosage, condition,
                         req.RunId, log, ct);
                     await log.WriteAsync("done",
-                        result.Finished ? $"done in {log.Seconds} s, {result.Steps.Count} tool calls" : $"ended without an answer: {result.FinishReason}",
+                        result.Finished
+                            ? $"done in {log.Seconds} s, {result.Steps.Count} tool calls: {string.Join(" + ", result.Signal?["outcome"]?.AsArray().Select(x => x?.ToString()) ?? [])}"
+                            : $"ended without a review signal: {result.FinishReason}",
                         new JsonObject
                         {
                             ["finished"] = result.Finished, ["answer"] = result.Answer, ["finishReason"] = result.FinishReason,
+                            ["signal"] = result.Signal?.DeepClone(),
                             ["steps"] = JsonSerializer.SerializeToNode(result.Steps, JsonSerializerOptions.Web),
                         }, ct);
                 }
