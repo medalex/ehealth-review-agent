@@ -52,7 +52,7 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
           "fact_statuses":{"type":"array","description":"One entry for every fact required by the policy.","items":{"type":"object","properties":{
             "fact":{"type":"string","description":"The fact as named by the policy, e.g. eGFR"},
             "confirmed":{"type":"boolean"},
-            "record_ids":{"type":"array","items":{"type":"string"},"description":"Required if confirmed: the records that confirm the fact"},
+            "record_ids":{"type":"array","items":{"type":"string"},"description":"Required if confirmed: the records that confirm the fact. Required if the reason is no_data_signed: the signed statements of absence"},
             "reason":{"type":"string","enum":["data_not_retrieved","no_data_signed","unreadable","outdated","not_comparable","conflicting"],"description":"Required if confirmed is false."}},
             "required":["fact","confirmed"],"additionalProperties":false}},
           "issues":{"type":"array","description":"Detected issues. Empty if none.","items":{"type":"object","properties":{
