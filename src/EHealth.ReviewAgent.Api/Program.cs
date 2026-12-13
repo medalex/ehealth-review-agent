@@ -7,12 +7,14 @@ builder.Configuration.AddJsonFile("profiles.json", optional: false).AddEnvironme
 
 builder.Services.Configure<AgentOptions>(builder.Configuration.GetSection(AgentOptions.Section));
 builder.Services.AddSingleton(ClientKeys.FromConfig(builder.Configuration));
+// Every request of the agent to MFSSIA and to the sources is reported into the log of its review (ReviewHttpLog).
+builder.Services.AddTransient<ReviewHttpLog>();
 builder.Services.AddHttpClient("mfssia", c =>
 {
     c.BaseAddress = new Uri((builder.Configuration["MfssiaUrl"] ?? MfssiaClient.DefaultBaseUrl).TrimEnd('/') + "/");
     c.Timeout = TimeSpan.FromSeconds(120);
-});
-builder.Services.AddHttpClient("sources");
+}).AddHttpMessageHandler<ReviewHttpLog>();
+builder.Services.AddHttpClient("sources").AddHttpMessageHandler<ReviewHttpLog>();
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>

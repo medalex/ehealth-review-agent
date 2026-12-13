@@ -1,4 +1,6 @@
 using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 
@@ -41,11 +43,14 @@ public static class ReviewEndpoints
         // must belong to the calling organization (MFSSIA physician registry): an organization has prescriptions
         // reviewed only for its own physicians. Profile: the default one when not given. Condition: a factor of the
         // evaluation (see Condition); a hospital gives none and gets the default.
-        group.MapPost("/reviews", async (ReviewRequest req, HttpRequest http, ClientKeys clients,
-            IOptions<AgentOptions> options, IHttpClientFactory factory, CancellationToken ct) =>
+        // A request that is refused gets a JSON error (400, 403, 503). A review that starts is answered as it runs:
+        // application/x-ndjson, one event per line (see ReviewLog): start, then model_call, model_answer, tool_call,
+        // http, tool_result as they happen, and last done (the result) or error.
+        group.MapPost("/reviews", async (ReviewRequest req, HttpContext http, ClientKeys clients,
+            IOptions<AgentOptions> options, IHttpClientFactory factory, ILoggerFactory loggers, CancellationToken ct) =>
         {
             var o = options.Value;
-            var organization = clients.OrganizationOf(http)!;
+            var organization = clients.OrganizationOf(http.Request)!;
             if (string.IsNullOrWhiteSpace(req.DoctorId))
                 return Results.BadRequest(new { error = "DoctorId is required" });
             if (!PatientDid.IsValid(req.PatientId))
@@ -75,20 +80,40 @@ public static class ReviewEndpoints
 
             using (chat)
             {
-                var agent = new ReviewAgent(chat, profile, o.Sources, mfssia, factory.CreateClient("sources"));
-                var result = await agent.ReviewAsync(req.DoctorId, req.PatientId, req.Medication, req.Dosage, condition, req.RunId, ct);
-                return Results.Ok(new
+                http.Response.ContentType = "application/x-ndjson; charset=utf-8";
+                http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+                var log = new ReviewLog(http.Response, loggers.CreateLogger("EHealth.ReviewAgent.Review"), Guid.NewGuid().ToString("N")[..8]);
+                ReviewLog.Current = log;
+                var model = ChatClientFactory.ModelOf(profile);
+                await log.WriteAsync("start",
+                    $"start: {req.Medication} {req.Dosage} for {organization}, profile {profileName} ({profile.Provider} / {model}), condition {condition}",
+                    new JsonObject
+                    {
+                        ["reviewId"] = log.ReviewId, ["organization"] = organization, ["profile"] = profileName,
+                        ["provider"] = profile.Provider, ["model"] = model, ["condition"] = condition.ToString(),
+                        ["medication"] = req.Medication, ["dosage"] = req.Dosage,
+                    }, ct);
+                try
                 {
-                    organization,
-                    profile = profileName,
-                    provider = profile.Provider,
-                    model = ChatClientFactory.ModelOf(profile),
-                    condition = condition.ToString(),
-                    result.Finished,
-                    result.Answer,
-                    result.FinishReason,
-                    result.Steps,
-                });
+                    var agent = new ReviewAgent(chat, profile, o.Sources, mfssia, factory.CreateClient("sources"));
+                    var result = await agent.ReviewAsync(req.DoctorId, req.PatientId, req.Medication, req.Dosage, condition,
+                        req.RunId, log, ct);
+                    await log.WriteAsync("done",
+                        result.Finished ? $"done in {log.Seconds} s, {result.Steps.Count} tool calls" : $"ended without an answer: {result.FinishReason}",
+                        new JsonObject
+                        {
+                            ["finished"] = result.Finished, ["answer"] = result.Answer, ["finishReason"] = result.FinishReason,
+                            ["steps"] = JsonSerializer.SerializeToNode(result.Steps, JsonSerializerOptions.Web),
+                        }, ct);
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested)
+                {
+                    // The review could not go on (the model provider or MFSSIA failed): said in the stream, which has
+                    // already begun with 200.
+                    await log.WriteAsync("error", $"error: {e.GetType().Name}: {e.Message}",
+                        new JsonObject { ["error"] = $"{e.GetType().Name}: {e.Message}" }, CancellationToken.None);
+                }
+                return Results.Empty;
             }
         });
     }

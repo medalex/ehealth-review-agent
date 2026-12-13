@@ -36,8 +36,9 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
             Schema("""{"type":"object","properties":{"source_id":{"type":"string"}},"required":["source_id"],"additionalProperties":false}""")),
     ];
 
+    // log: the events of the review as they happen (see ReviewLog); null: none.
     public async Task<ReviewResult> ReviewAsync(string doctorId, string patientId, string medication, string dosage,
-        Condition condition, string? runId = null, CancellationToken ct = default)
+        Condition condition, string? runId = null, ReviewLog? log = null, CancellationToken ct = default)
     {
         var review = new ReviewContext(patientId, doctorId, runId, condition);
         var policyTool = new GetPolicyTool(mfssia);
@@ -53,9 +54,35 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
 
         for (var step = 1; step <= options.MaxSteps; step++)
         {
+            if (log is not null)
+                await log.WriteAsync("model_call", $"step {step}: model call ({messages.Count} messages)",
+                    new JsonObject { ["step"] = step }, ct);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var response = await chat.GetResponseAsync(messages, chatOptions, ct);
             messages.AddMessages(response);
             var calls = response.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().ToList();
+            if (log is not null)
+            {
+                var seconds = Math.Round(clock.Elapsed.TotalSeconds, 1);
+                var tokens = response.Usage is { } u ? $"; tokens in {u.InputTokenCount}, out {u.OutputTokenCount}" : "";
+                await log.WriteAsync("model_answer",
+                    $"step {step}: model answered in {seconds} s ({response.FinishReason?.Value ?? "no finish reason"})"
+                    + (calls.Count > 0 ? " → " + string.Join(", ", calls.Select(c => c.Name)) : "") + tokens,
+                    new JsonObject
+                    {
+                        ["step"] = step,
+                        ["seconds"] = seconds,
+                        ["finishReason"] = response.FinishReason?.Value,
+                        ["inputTokens"] = response.Usage?.InputTokenCount,
+                        ["outputTokens"] = response.Usage?.OutputTokenCount,
+                        ["text"] = response.Text,
+                        ["toolCalls"] = new JsonArray(calls.Select(c => (JsonNode)new JsonObject
+                        {
+                            ["tool"] = c.Name,
+                            ["arguments"] = c.Arguments is null ? null : JsonNode.Parse(JsonSerializer.Serialize(c.Arguments)),
+                        }).ToArray()),
+                    }, ct);
+            }
             if (calls.Count == 0)
                 return new ReviewResult(true, response.Text, response.FinishReason?.Value, steps);
 
@@ -63,7 +90,16 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
             var documents = new List<AIContent>();
             foreach (var call in calls)
             {
+                var arguments = call.Arguments is null ? null : JsonSerializer.Serialize(call.Arguments);
+                if (log is not null)
+                    await log.WriteAsync("tool_call", $"step {step}: {call.Name} {arguments}", new JsonObject
+                    {
+                        ["step"] = step, ["tool"] = call.Name,
+                        ["arguments"] = arguments is null ? null : JsonNode.Parse(arguments),
+                    }, ct);
+
                 JsonNode result;
+                var documentIds = new List<string>();
                 switch (call.Name)
                 {
                     case "get_policy":
@@ -72,6 +108,7 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
                     case "get_records":
                         var answer = await recordsTool.RunAsync(Argument(call, "source_id"), ct);
                         result = answer.Result;
+                        documentIds.AddRange(answer.Documents.Select(d => d.RecordId));
                         documents.AddRange(answer.Documents.Select(d =>
                             new DataContent(Convert.FromBase64String(d.PdfBase64), "application/pdf") { Name = d.RecordId }));
                         break;
@@ -81,7 +118,14 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
                 }
                 var text = result.ToJsonString();
                 results.Add(new FunctionResultContent(call.CallId, text));
-                steps.Add(new ReviewStep(call.Name, call.Arguments is null ? null : JsonSerializer.Serialize(call.Arguments), text));
+                steps.Add(new ReviewStep(call.Name, arguments, text));
+                if (log is not null)
+                    await log.WriteAsync("tool_result", $"step {step}: {call.Name} → {Outline(result, documentIds.Count)}",
+                        new JsonObject
+                        {
+                            ["step"] = step, ["tool"] = call.Name, ["result"] = result.DeepClone(),
+                            ["documents"] = new JsonArray(documentIds.Select(id => (JsonNode)id).ToArray()),
+                        }, ct);
             }
             messages.Add(new ChatMessage(ChatRole.Tool, results));
             if (documents.Count > 0)
@@ -90,6 +134,21 @@ public sealed class ReviewAgent(IChatClient chat, AgentProfile options, IReadOnl
         }
 
         return new ReviewResult(false, null, $"No answer within {options.MaxSteps} model calls", steps);
+    }
+
+    // What a tool result is, without its content (the content may be patient data): the state, the counts, the error.
+    private static string Outline(JsonNode result, int documents)
+    {
+        if (result is not JsonObject o) return "answer";
+        if (o["error"] is { } error) return $"error: {error}";
+        var parts = new List<string>();
+        if (o["state"] is { } state) parts.Add($"state {state}");
+        if (o["records"] is JsonArray records) parts.Add($"{records.Count} records");
+        if (o["absence_statements"] is JsonArray absence && absence.Count > 0) parts.Add($"{absence.Count} absence statements");
+        if (documents > 0) parts.Add($"{documents} PDFs");
+        if (o["reason"] is { } reason) parts.Add($"reason: {reason}");
+        if (parts.Count == 0) parts.Add("fields " + string.Join(", ", o.Select(p => p.Key)));
+        return string.Join(", ", parts);
     }
 
     private static string Argument(FunctionCallContent call, string name) =>
